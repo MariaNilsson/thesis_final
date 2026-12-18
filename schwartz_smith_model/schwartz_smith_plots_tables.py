@@ -1,0 +1,618 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
+from scipy.stats import ks_2samp
+from scipy.linalg import cho_factor, cho_solve, LinAlgError
+from statsmodels.tools.numdiff import approx_hess
+from schwartz_smith_specifications import (
+    prepare_kalman_data, PARAMETER_NAMES, negative_loglikelihood, kalman_filter
+)
+
+
+
+# ============================================================
+# 1. Read csv files and prepare data
+# ============================================================
+
+csv_path = Path("final/schwartz_smith_model/results/"
+            "kf_results_2009-2024_M1-M2-M3-M4-M5-M6-M7-Q1-Q2-Q3-Y1-Y2_M1000.csv")
+
+parameters_path = csv_path.with_name(
+    csv_path.name.replace("kf_results_", "parameters_", 1))
+
+futures_path = Path("final/data/wti_futures_filtered.csv")
+original_dates_path = Path("final/data/wti_original_trade_dates.csv")
+
+selected_mnames = ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "Q1", "Q2", "Q3", "Y1", "Y2"]
+plot_contracts = ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "Q1", "Q2", "Q3", "Y1", "Y2"]
+
+start_date = pd.Timestamp("2009-01-01")
+end_date = pd.Timestamp("2024-12-31")
+
+rmse_periods = [
+    ("2009–2013", "2009-01-01", "2013-12-31"),
+    ("2014–2019", "2014-01-01", "2019-12-31"),
+    ("2020–2021", "2020-01-01", "2021-12-31"),
+    ("2022–2024", "2022-01-01", "2024-12-31"),
+]
+
+a0_xi = np.log(70.9)
+M = 1000.0
+n_sim = 1000
+n_display = 5
+simulation_seed = 123
+
+parameter_bounds = {
+    "kappa": (0.01, 20),
+    "mu_xi_q": (-10, 10),
+    "sigma_chi": (0.001, 5),
+    "sigma_xi": (0.001, 5),
+    "lambda_chi": (-10, 10),
+    "lambda_xi": (-10, 10),
+    "rho": (-0.99, 0.99),
+    "p_e": (1e-6, 5),
+}
+
+labels = {
+    "kappa": r"$\kappa$",
+    "mu_xi_q": r"$\mu_\xi$",
+    "sigma_chi": r"$\sigma_\chi$",
+    "sigma_xi": r"$\sigma_\xi$",
+    "lambda_chi": r"$\lambda_\chi$",
+    "lambda_xi": r"$\lambda_\xi$",
+    "rho": r"$\rho$",
+    "p_e": r"$p_e$",
+}
+
+states = pd.read_csv(csv_path, parse_dates=["Trade Date"])
+states = states.sort_values("Trade Date").reset_index(drop=True)
+parameters = pd.read_csv(parameters_path)
+p = dict(zip(parameters["parameter"], parameters["estimate"]))
+
+wti_futures = pd.read_csv(futures_path, parse_dates=["Trade Date"])
+original_dates = pd.read_csv(original_dates_path, parse_dates=["Trade Date"])
+
+wti_selected = wti_futures.loc[
+    wti_futures["Trade Date"].between(start_date, end_date)
+    & wti_futures["Mname"].isin(selected_mnames)
+].copy()
+
+y, tau, dates, contracts, dt = prepare_kalman_data(
+    df=wti_selected,
+    original_dates=original_dates,
+    date_col="Trade Date",
+    contract_col="Mname",
+    maturity_col="Time to maturity",
+    price_col="Settlement Price",
+    initial_dt=1.0 / 252.0,
+)
+
+theta_hat = np.array([p[name] for name in PARAMETER_NAMES], dtype=float)
+
+fit_data = wti_futures.loc[
+    wti_futures["Trade Date"].isin(dates)
+    & wti_futures["Mname"].isin(plot_contracts)
+].merge(
+    states[["Trade Date", "chi_filtered", "xi_filtered"]],
+    on="Trade Date", how="inner", validate="many_to_one",
+)
+
+historical = (
+    fit_data.pivot(index="Trade Date", columns="Mname", values="Settlement Price")
+    .reindex(index=dates, columns=plot_contracts)
+)
+maturities = (
+    fit_data.pivot(index="Trade Date", columns="Mname", values="Time to maturity")
+    .reindex(index=dates, columns=plot_contracts)
+)
+symbols = (
+    fit_data.pivot(index="Trade Date", columns="Mname", values="Symbol")
+    .reindex(index=dates, columns=plot_contracts)
+)
+
+historical_prices = historical.to_numpy(dtype=float)
+tau_plot = maturities.to_numpy(dtype=float)
+symbol_values = symbols.to_numpy()
+valid_symbols = symbols.notna().to_numpy()
+
+# Retain only increments between consecutive trading dates
+# with unchanged contract symbols and available prices and maturities.
+same_symbol = (
+    (symbol_values[1:] == symbol_values[:-1])
+    & valid_symbols[1:] & valid_symbols[:-1]
+)
+delta_hist = np.diff(historical_prices, axis=0)
+valid_increments = (
+    same_symbol
+    & np.isclose(dt[1:, None], 1.0 / 252.0)
+    & np.isfinite(delta_hist)
+    & np.isfinite(tau_plot[1:])
+    & np.isfinite(tau_plot[:-1])
+)
+
+
+
+# ============================================================
+# 1.1. Pricing and simulation functions
+# ============================================================
+
+def futures_pricing_terms(tau_values):
+    kappa = p["kappa"]
+    exp_tau = np.exp(-kappa * np.asarray(tau_values, dtype=float))
+    var_chi = p["sigma_chi"]**2 * (-np.expm1(-2 * kappa * tau_values)) / (2 * kappa)
+    var_xi = p["sigma_xi"]**2 * tau_values
+    cov_chi_xi = (
+        p["rho"] * p["sigma_chi"] * p["sigma_xi"]
+        * (-np.expm1(-kappa * tau_values)) / kappa
+    )
+    A_tau = p["mu_xi_q"] * tau_values + 0.5 * (var_chi + var_xi + 2 * cov_chi_xi)
+    return exp_tau, A_tau
+
+
+def futures_price(chi, xi, exp_tau, A_tau):
+    return np.exp(exp_tau * chi + xi + A_tau)
+
+
+def simulate_factors(n_paths, seed):
+    rng = np.random.default_rng(seed)
+    K = len(dates)
+    chi_sim = np.empty((K, n_paths))
+    xi_sim = np.empty((K, n_paths))
+
+    chi_sim[0] = float(states["chi_filtered"].iloc[0])
+    xi_sim[0] = float(states["xi_filtered"].iloc[0])
+
+    kappa = p["kappa"]
+    exp_kappa = np.exp(-kappa * dt)
+    var_chi = p["sigma_chi"]**2 * (-np.expm1(-2 * kappa * dt)) / (2 * kappa)
+    var_xi = p["sigma_xi"]**2 * dt
+    cov_chi_xi = (
+        p["rho"] * p["sigma_chi"] * p["sigma_xi"]
+        * (-np.expm1(-kappa * dt)) / kappa
+    )
+
+    for k in range(1, K):
+        z = rng.standard_normal((n_paths, 2))
+        sd_chi = np.sqrt(var_chi[k])
+        innovation_chi = sd_chi * z[:, 0]
+        innovation_xi = (
+            (cov_chi_xi[k] / sd_chi) * z[:, 0]
+            + np.sqrt(max(0.0, var_xi[k] - cov_chi_xi[k]**2 / var_chi[k])) * z[:, 1]
+        )
+
+        chi_sim[k] = (
+            exp_kappa[k] * chi_sim[k - 1]
+            + p["lambda_chi"] / kappa * (1 - exp_kappa[k])
+            + innovation_chi
+        )
+        xi_sim[k] = (
+            xi_sim[k - 1]
+            + (p["mu_xi_q"] + p["lambda_xi"]) * dt[k]
+            + innovation_xi
+        )
+
+    return chi_sim, xi_sim
+
+
+def evaluate_loglikelihood(theta):
+    result = negative_loglikelihood(theta, y, tau, dates, dt, a0_xi, M)
+    return -result if np.isfinite(result) and result < 1e100 else np.nan
+
+
+def simulated_price_increments(j):
+    exp_tau_j = exp_tau_plot[:, j, None]
+    A_tau_j = A_tau_plot[:, j, None]
+    prices = futures_price(chi_sim, xi_sim, exp_tau_j, A_tau_j)
+    return np.diff(prices, axis=0)
+
+
+def valid_increment_samples(j):
+    valid = valid_increments[:, j]
+    observed = delta_hist[valid, j]
+    simulated = simulated_price_increments(j)[valid, :]
+    return observed, simulated
+
+
+def histogram_comparison(ax, observed, simulated, contract, ks_stat):
+    pooled = simulated.ravel()
+    lower = min(np.percentile(observed, 0.2), np.percentile(pooled, 0.2))
+    upper = max(np.percentile(observed, 99.8), np.percentile(pooled, 99.8))
+    if upper <= lower:
+        raise ValueError("Cannot construct histogram bins for a degenerate sample.")
+
+    bins = np.linspace(lower, upper, 60)
+    width = bins[1] - bins[0]
+    for sample, color, name in (
+        (observed, "tab:blue", "Historical"),
+        (pooled, "tab:orange", "Simulated"),
+    ):
+        counts, _ = np.histogram(sample, bins=bins)
+        ax.bar(
+            bins[:-1], counts / (len(sample) * width), width=width,
+            align="edge", color=color, alpha=0.5, label=name,
+            edgecolor="black", linewidth=0.1,
+        )
+    ax.set_title(f"{contract} (KS = {ks_stat:.3f})")
+    ax.grid(alpha=0.25)
+    ax.set_axisbelow(True)
+
+
+
+# ============================================================
+# 2. Conventional and sandwich standard errors
+# ============================================================
+
+scale_floors = {
+    "kappa": 0.1,
+    "mu_xi_q": 0.1,
+    "sigma_chi": 0.01,
+    "sigma_xi": 0.01,
+    "lambda_chi": 0.1,
+    "lambda_xi": 0.1,
+    "rho": 0.1,
+    "p_e": 0.001,
+}
+
+scales = np.maximum(
+    np.abs(theta_hat),
+    [scale_floors[name] for name in PARAMETER_NAMES]
+)
+
+q = len(theta_hat)
+z0 = np.zeros(q)
+h_hess, h_score = 3e-3, 1e-4
+
+lower, upper = np.array([
+    parameter_bounds[name] for name in PARAMETER_NAMES
+]).T
+
+loglikelihood_hat = evaluate_loglikelihood(theta_hat)
+saved_ll = states["loglikelihood_by_date"].to_numpy(dtype=float).sum()
+
+if not np.isfinite(loglikelihood_hat) or not np.isclose(
+    loglikelihood_hat, saved_ll, rtol=1e-7, atol=1e-4
+):
+    raise ValueError("Likelihood does not reproduce the saved calibration.")
+
+
+def negative_loglikelihood_scaled(z):
+    theta = theta_hat + scales * z
+    value = negative_loglikelihood(
+        theta, y, tau, dates, dt, a0_xi, M
+    )
+
+    if not np.isfinite(value) or value >= 1e100:
+        raise ValueError("Invalid likelihood during differentiation.")
+
+    return value
+
+
+def loglikelihood_by_date_scaled(z):
+    theta = theta_hat + scales * z
+
+    result = kalman_filter(
+        y=y, tau=tau, dates=dates, dt=dt, a0_xi=a0_xi, M=M,
+        **dict(zip(PARAMETER_NAMES, theta)),
+    )
+
+    ll = np.asarray(result["loglikelihood_by_date"], dtype=float)
+
+    if ll.shape != (len(dates),) or not np.all(np.isfinite(ll)):
+        raise ValueError("Invalid daily likelihood contributions.")
+
+    return ll
+
+
+def compute_standard_errors():
+    missing = np.full(q, np.nan)
+
+    # Central Hessian differences require an interior estimate.
+    if np.any(theta_hat - 2 * h_hess * scales <= lower) or np.any(
+        theta_hat + 2 * h_hess * scales >= upper
+    ):
+        print("Warning: estimate too close to a parameter bound.")
+        return missing, missing.copy()
+
+    # --------------------------------------------------------
+    # Conventional standard errors
+    # --------------------------------------------------------
+
+    H = approx_hess(
+        z0, negative_loglikelihood_scaled, epsilon=h_hess
+    )
+    H = (H + H.T) / 2
+
+    if not np.all(np.isfinite(H)):
+        print("Warning: non-finite Hessian.")
+        return missing, missing.copy()
+
+    eigenvalues = np.linalg.eigvalsh(H)
+
+    if eigenvalues[0] <= 0 or eigenvalues[-1] / eigenvalues[0] > 1e12:
+        print("Warning: Hessian is not positive definite or is ill-conditioned.")
+        return missing, missing.copy()
+
+    try:
+        H_inv = cho_solve(cho_factor(H, lower=True), np.eye(q))
+    except LinAlgError:
+        print("Warning: Hessian inversion failed.")
+        return missing, missing.copy()
+
+    se = scales * np.sqrt(np.diag(H_inv))
+
+    # --------------------------------------------------------
+    # Sandwich standard errors
+    # --------------------------------------------------------
+
+    if not np.isclose(
+        loglikelihood_by_date_scaled(z0).sum(),
+        loglikelihood_hat, rtol=1e-7, atol=1e-4
+    ):
+        raise ValueError("Daily likelihood contributions do not match.")
+
+    # Daily score vectors using central differences.
+    scores = np.column_stack([
+        (loglikelihood_by_date_scaled(step)
+         - loglikelihood_by_date_scaled(-step))
+        / (2 * h_score)
+        for step in h_score * np.eye(q)
+    ])
+
+    J = scores.T @ scores
+
+    covariance_sandwich = H_inv @ J @ H_inv
+    se_sandwich = scales * np.sqrt(np.diag(covariance_sandwich))
+
+    return se, se_sandwich
+
+se, se_sandwich = compute_standard_errors()
+
+# ------------------------------------------------------------
+# Comparison table
+# ------------------------------------------------------------
+
+se_comparison = pd.DataFrame({
+    "Parameter": PARAMETER_NAMES,
+    "Estimate": theta_hat,
+    "Hessian SE": se,
+    "Sandwich SE": se_sandwich,
+})
+
+se_comparison["SE ratio"] = se_sandwich / se
+se_comparison["Difference (%)"] = 100 * (se_comparison["SE ratio"] - 1)
+
+print("\nComparison of Hessian and sandwich standard errors:")
+print(se_comparison.to_string(index=False, float_format=lambda x: f"{x:.8g}"))
+
+
+
+# ============================================================
+# 3. Log-likelihood slices around the parameter estimates
+# ============================================================
+
+minimum_half_width = {
+    "kappa": 0.01, "mu_xi_q": 0.01, "sigma_chi": 0.005,
+    "sigma_xi": 0.005, "lambda_chi": 0.01, "lambda_xi": 0.01,
+    "rho": 0.05, "p_e": 1e-6,
+}
+n_grid = 21
+fig, axes = plt.subplots(2, 4, figsize=(16, 7))
+
+for j, (name, ax) in enumerate(zip(PARAMETER_NAMES, axes.flat)):
+    estimate = theta_hat[j]
+    lower_bound, upper_bound = parameter_bounds[name]
+    half_width = max(0.20 * abs(estimate), minimum_half_width[name])
+    lower = max(lower_bound, estimate - half_width)
+    upper = min(upper_bound, estimate + half_width)
+    grid = np.unique(np.r_[np.linspace(lower, upper, n_grid), estimate])
+    slice_values = np.full(grid.shape, np.nan)
+
+    for i, value in enumerate(grid):
+        theta_trial = theta_hat.copy()
+        theta_trial[j] = value
+        slice_values[i] = evaluate_loglikelihood(theta_trial)
+
+    ax.plot(grid, slice_values, color="tab:blue", linewidth=1.3)
+    ax.axvline(estimate, color="red", linestyle="--", linewidth=1)
+    ax.plot(estimate, loglikelihood_hat, marker="o", color="red", markersize=3)
+    ax.set_xlabel(labels[name], fontsize=13)
+    ax.set_ylabel("Log-likelihood")
+    ax.grid(alpha=0.25)
+    ax.ticklabel_format(
+        axis="both", style="sci", scilimits=(-3, 4),
+        useOffset=False, useMathText=True,
+    )
+    finite_slice = slice_values[np.isfinite(slice_values)]
+
+fig.suptitle("Log-likelihood slices at the estimated parameters")
+fig.tight_layout(rect=[0, 0, 1, 0.94], w_pad=0.77, h_pad=1.0)
+plt.show()
+
+
+
+# ============================================================
+# 4. Filtered factors, five P-simulations, and a 99% band
+# ============================================================
+
+chi_sim, xi_sim = simulate_factors(n_sim, simulation_seed)
+exp_tau_plot, A_tau_plot = futures_pricing_terms(tau_plot)
+
+fig, axes = plt.subplots(2, 1, figsize=(10, 5), sharex=True)
+for ax, filtered, simulated, ylabel in (
+    (axes[0], states["xi_filtered"].to_numpy(), xi_sim, r"$\xi_t$"),
+    (axes[1], states["chi_filtered"].to_numpy(), chi_sim, r"$\chi_t$"),
+):
+    lower_band, upper_band = np.quantile(simulated, [0.005, 0.995], axis=1)
+    ax.fill_between(
+        dates, lower_band, upper_band, color="#EAEAEA", alpha=0.65,
+        linewidth=0, zorder=0,
+    )
+    for j in range(n_display):
+        ax.plot(dates, simulated[:, j], alpha=0.6, linewidth=0.6,
+                label="Simulated" if j == 0 else None)
+    ax.plot(dates, filtered, color="black", linewidth=0.6,
+            label="Filtered", zorder=3)
+    ax.set_ylabel(ylabel)
+    ax.grid(alpha=0.3)
+axes[1].set_xlabel("Trade date")
+axes[1].set_xlim(dates.min(), dates.max())
+fig.tight_layout()
+for ax in axes:
+    ax.tick_params(axis="both", labelsize=8)
+    ax.xaxis.label.set_size(10)
+    ax.yaxis.label.set_size(10)
+plt.show()
+
+
+
+# ============================================================
+# 5. Model-implied futures prices and RMSEs
+# ============================================================
+
+exp_tau_fit, A_tau_fit = futures_pricing_terms(
+    fit_data["Time to maturity"].to_numpy(dtype=float)
+)
+fit_data["implied_futures_price"] = futures_price(
+    fit_data["chi_filtered"].to_numpy(dtype=float),
+    fit_data["xi_filtered"].to_numpy(dtype=float),
+    exp_tau_fit, A_tau_fit,
+)
+fit_data["squared_error"] = (
+    fit_data["Settlement Price"] - fit_data["implied_futures_price"]
+) ** 2
+
+rmse_contracts = (
+    fit_data.groupby("Mname")["squared_error"]
+    .agg(["count", "mean"])
+    .reindex(plot_contracts)
+    .rename(columns={"count": "N"})
+)
+rmse_contracts["RMSE"] = np.sqrt(rmse_contracts.pop("mean"))
+rmse_contracts.index.name = "Contract"
+rmse_contracts.loc["Overall"] = [
+    fit_data["squared_error"].count(), np.sqrt(fit_data["squared_error"].mean())
+]
+print("\nRMSE by contract and overall (USD/barrel):")
+print(rmse_contracts.to_string(formatters={
+    "N": lambda n: f"{int(n)}",
+    "RMSE": lambda v: f"{v:.5f}",
+}))
+
+period_results = []
+for period, period_start, period_end in rmse_periods:
+    period_data = fit_data.loc[
+        fit_data["Trade Date"].between(pd.Timestamp(period_start), pd.Timestamp(period_end))
+    ]
+    period_results.append({
+        "Period": period,
+        "N": period_data["squared_error"].count(),
+        "RMSE": (
+            np.sqrt(period_data["squared_error"].mean())
+            if period_data["squared_error"].count() else np.nan
+        ),
+    })
+rmse_period_table = pd.DataFrame(period_results)
+print("\nOverall RMSE by sub-period (USD/barrel):")
+print(rmse_period_table.to_string(index=False, float_format=lambda x: f"{x:.5f}"))
+
+
+
+# ============================================================
+# 6. Mean and standard deviation of non-roll price increments
+# ============================================================
+
+comparison_rows = []
+ks_rows = []
+
+for j, contract in enumerate(plot_contracts):
+    observed, simulated = valid_increment_samples(j)
+
+    mean_by_path = np.mean(simulated, axis=0)
+    std_by_path = np.std(simulated, axis=0, ddof=1)
+
+    comparison_rows.append({
+        "Contract": contract,
+        "Average maturity": np.nanmean(tau_plot[:, j]),
+        "Historical mean": np.mean(observed),
+        "Simulated mean": np.mean(mean_by_path),
+        "Mean lower": np.quantile(mean_by_path, 0.025),
+        "Mean upper": np.quantile(mean_by_path, 0.975),
+        "Historical std": np.std(observed, ddof=1),
+        "Simulated std": np.mean(std_by_path),
+        "Std lower": np.quantile(std_by_path, 0.025),
+        "Std upper": np.quantile(std_by_path, 0.975),
+    })
+
+    ks_stat = ks_2samp(observed, simulated.ravel(), method="asymp").statistic
+    ks_rows.append({
+        "Contract": contract,
+        "N historical": len(observed),
+        "N simulated": simulated.size,
+        "KS statistic": ks_stat,
+    })
+
+comparison = pd.DataFrame(comparison_rows).sort_values("Average maturity")
+ks_comparison = pd.DataFrame(ks_rows).sort_values(
+    "KS statistic", ascending=False, ignore_index=True
+)
+
+x = comparison["Average maturity"].to_numpy()
+fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+
+for ax, hist_col, sim_col, lo_col, hi_col, ylabel in (
+    (axes[0], "Historical mean", "Simulated mean", "Mean lower", "Mean upper",
+     "Mean of price increments"),
+    (axes[1], "Historical std", "Simulated std", "Std lower", "Std upper",
+     "Standard deviation of price increments"),
+):
+
+    ax.fill_between(
+        x, comparison[lo_col].to_numpy(), comparison[hi_col].to_numpy(),
+        color="#EAEAEA", alpha=0.65, zorder=0,
+    )
+
+    ax.plot(x, comparison[hist_col], "o-", label="Historical")
+    ax.plot(x, comparison[sim_col], "o-", label="Simulated")
+
+    for contract, maturity, value in zip(
+        comparison["Contract"], x, comparison[sim_col]
+    ):
+        ax.annotate(
+            contract, (maturity, value), xytext=(0, 8),
+            textcoords="offset points", ha="center", va="bottom",
+            fontsize=7, rotation=90, color="0.3",
+        )
+    ax.set_xlabel("Average time to maturity (years)", size=12)
+    ax.set_ylabel(ylabel, size=12)
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+plt.tight_layout(w_pad=4)
+plt.show()
+
+
+
+# ============================================================
+# 7. KS test results and histograms: worst and best contract
+# ============================================================
+
+print("\nKS statistics for price increments:")
+print(ks_comparison.to_string(index=False, float_format=lambda z: f"{z:.5f}"))
+
+worst_contract = ks_comparison.iloc[0]["Contract"]
+best_contract = ks_comparison.iloc[-1]["Contract"]
+fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+
+for ax, contract in zip(axes, [worst_contract, best_contract]):
+    j = plot_contracts.index(contract)
+    observed, simulated = valid_increment_samples(j)
+    ks_stat = float(ks_comparison.set_index("Contract").loc[contract, "KS statistic"])
+    histogram_comparison(ax, observed, simulated, contract, ks_stat)
+
+fig.supylabel("Density")
+fig.supylabel("Density", x=0.05)
+for ax in axes:
+    ax.legend(loc="upper right", fontsize=9)
+plt.tight_layout(rect=[0.03, 0.03, 1, 0.96], w_pad=2)
+plt.show()
